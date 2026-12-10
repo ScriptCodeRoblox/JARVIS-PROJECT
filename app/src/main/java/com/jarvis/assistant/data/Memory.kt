@@ -28,6 +28,12 @@ object Memory {
         save(context, notes.takeLast(60))
     }
 
+    fun remove(context: Context, note: String) {
+        val notes = list(context).toMutableList()
+        notes.remove(note)
+        save(context, notes)
+    }
+
     fun clear(context: Context) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove(KEY).apply()
     }

@@ -18,7 +18,8 @@ class MessageStore(private val context: Context) {
                 ChatMessage(
                     text = o.optString("text"),
                     fromUser = o.optBoolean("fromUser"),
-                    raw = o.optString("raw", o.optString("text"))
+                    raw = o.optString("raw", o.optString("text")),
+                    time = o.optLong("time", System.currentTimeMillis())
                 )
             }.filter { it.text.isNotBlank() }
         }
@@ -35,6 +36,7 @@ class MessageStore(private val context: Context) {
                         .put("text", it.text)
                         .put("fromUser", it.fromUser)
                         .put("raw", it.raw)
+                        .put("time", it.time)
                 )
             }
             file.writeText(arr.toString())

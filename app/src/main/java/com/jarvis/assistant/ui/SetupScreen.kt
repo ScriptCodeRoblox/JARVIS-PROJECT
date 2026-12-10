@@ -18,6 +18,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -26,6 +27,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -38,18 +40,37 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.jarvis.assistant.ai.LlmClient
 import com.jarvis.assistant.data.AppSettings
 import com.jarvis.assistant.data.Settings
+import kotlinx.coroutines.launch
 
 @Composable
 fun SetupScreen(onDone: () -> Unit) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val current = remember { Settings.read(context) }
 
     var provider by remember { mutableStateOf(if (current.provider == "openrouter") "openrouter" else "gemini") }
     var apiKey by remember { mutableStateOf(current.apiKey) }
     var model by remember { mutableStateOf(current.model.ifBlank { Settings.defaultModel(current.provider) }) }
     var userName by remember { mutableStateOf(current.userName) }
+
+    var testing by remember { mutableStateOf(false) }
+    var testResult by remember { mutableStateOf<String?>(null) }
+    var testOk by remember { mutableStateOf(false) }
+
+    fun draftSettings() = AppSettings(
+        provider = provider,
+        apiKey = apiKey,
+        model = model,
+        userName = userName,
+        handsFree = current.handsFree,
+        speakReplies = current.speakReplies,
+        speechRate = current.speechRate,
+        voiceName = current.voiceName,
+        useTools = current.useTools
+    )
 
     Column(
         modifier = Modifier
@@ -95,6 +116,7 @@ fun SetupScreen(onDone: () -> Unit) {
             ) {
                 provider = "gemini"
                 model = Settings.defaultModel("gemini")
+                testResult = null
             }
             ProviderCard(
                 title = "OpenRouter",
@@ -104,6 +126,7 @@ fun SetupScreen(onDone: () -> Unit) {
             ) {
                 provider = "openrouter"
                 model = Settings.defaultModel("openrouter")
+                testResult = null
             }
         }
 
@@ -118,7 +141,15 @@ fun SetupScreen(onDone: () -> Unit) {
         Spacer(Modifier.height(8.dp))
         OutlinedTextField(
             value = apiKey,
-            onValueChange = { apiKey = it },
+            onValueChange = { value ->
+                apiKey = value
+                testResult = null
+                val detected = Settings.detectProvider(value)
+                if (detected != null && detected != provider) {
+                    provider = detected
+                    model = Settings.defaultModel(detected)
+                }
+            },
             modifier = Modifier.fillMaxWidth(),
             label = { Text("Clave API") },
             placeholder = { Text(if (provider == "gemini") "AIza..." else "sk-or-v1-...") },
@@ -130,7 +161,7 @@ fun SetupScreen(onDone: () -> Unit) {
         Spacer(Modifier.height(6.dp))
         Text(
             if (provider == "gemini")
-                "Consiguela gratis en aistudio.google.com, boton \"Get API key\"."
+                "Consiguela gratis en aistudio.google.com, boton \"Create API key\"."
             else
                 "Consiguela en openrouter.ai, seccion Keys. Los modelos con :free son gratis.",
             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -149,7 +180,7 @@ fun SetupScreen(onDone: () -> Unit) {
         Spacer(Modifier.height(8.dp))
         OutlinedTextField(
             value = model,
-            onValueChange = { model = it },
+            onValueChange = { model = it; testResult = null },
             modifier = Modifier.fillMaxWidth(),
             label = { Text("Modelo") },
             singleLine = true,
@@ -168,15 +199,7 @@ fun SetupScreen(onDone: () -> Unit) {
         Spacer(Modifier.height(26.dp))
         Button(
             onClick = {
-                Settings.save(
-                    context,
-                    AppSettings(
-                        provider = provider,
-                        apiKey = apiKey,
-                        model = model,
-                        userName = userName
-                    )
-                )
+                Settings.save(context, draftSettings())
                 onDone()
             },
             modifier = Modifier
@@ -192,6 +215,45 @@ fun SetupScreen(onDone: () -> Unit) {
             Text("Activar JARVIS", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
         }
 
+        Spacer(Modifier.height(10.dp))
+        OutlinedButton(
+            onClick = {
+                testing = true
+                testResult = null
+                scope.launch {
+                    val outcome = runCatching { LlmClient().test(draftSettings()) }
+                    testing = false
+                    testOk = outcome.isSuccess
+                    testResult = outcome.fold(
+                        onSuccess = { "Conexion correcta. El modelo responde." },
+                        onFailure = { it.message ?: "No pude conectar. Revisa la clave y tu internet." }
+                    )
+                }
+            },
+            modifier = Modifier.fillMaxWidth(),
+            enabled = apiKey.isNotBlank() && !testing,
+            shape = RoundedCornerShape(16.dp)
+        ) {
+            Text(if (testing) "Probando..." else "Probar conexion")
+        }
+
+        testResult?.let { result ->
+            Spacer(Modifier.height(8.dp))
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                color = if (testOk) Color(0xFF0D2A1B) else Color(0xFF3A1210),
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, if (testOk) Color(0xFF2E7D4F) else Color(0xFF7A2A24))
+            ) {
+                Text(
+                    result,
+                    modifier = Modifier.padding(12.dp),
+                    color = if (testOk) Color(0xFFA9F0C0) else Color(0xFFFFB4AB),
+                    fontSize = 12.sp
+                )
+            }
+        }
+
         if (Settings.isConfigured(context)) {
             TextButton(onClick = onDone) {
                 Text("Volver sin cambios", color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -200,7 +262,7 @@ fun SetupScreen(onDone: () -> Unit) {
 
         Spacer(Modifier.height(18.dp))
         Text(
-            "Tu clave se guarda solo en este telefono. JARVIS no envia tus datos a ningun otro servidor.",
+            "Tu clave se guarda cifrada en este telefono. JARVIS no envia tus datos a ningun otro servidor.",
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             fontSize = 11.sp,
             textAlign = TextAlign.Center

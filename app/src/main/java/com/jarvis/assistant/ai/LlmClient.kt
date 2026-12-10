@@ -12,11 +12,17 @@ import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
 data class Turn(val role: String, val text: String)
+data class LlmReply(val text: String, val calls: List<JarvisAction>)
+
+/** The model answered but refused the tools. We retry without them. */
+private class ToolsRejected(message: String) : Exception(message)
+
+private class LlmHttpException(val code: Int, message: String) : Exception(message)
 
 object Http {
     val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(120, TimeUnit.SECONDS)
+        .readTimeout(180, TimeUnit.SECONDS)
         .writeTimeout(60, TimeUnit.SECONDS)
         .build()
 
@@ -32,38 +38,244 @@ object Http {
     }
 }
 
-/** Talks to Google Gemini or OpenRouter. */
+/** Talks to Google Gemini or OpenRouter, with real tools and live text. */
 class LlmClient {
 
     private companion object {
+        const val DEFAULT_GEMINI = "gemini-2.5-flash"
         const val FALLBACK_GEMINI = "gemini-2.5-flash"
+        const val DEFAULT_OPENROUTER = "meta-llama/llama-3.3-70b-instruct:free"
     }
 
-    suspend fun complete(settings: AppSettings, system: String, turns: List<Turn>): String =
-        withContext(Dispatchers.IO) {
-            if (settings.apiKey.isBlank()) {
-                throw IllegalStateException("Falta la clave API. Abre los ajustes y pégala.")
-            }
-            val cleanTurns = turns.filter { it.text.isNotBlank() }.takeLast(30)
-            if (settings.provider == "openrouter") openRouter(settings, system, cleanTurns)
-            else gemini(settings, system, cleanTurns)
+    suspend fun complete(
+        settings: AppSettings,
+        system: String,
+        turns: List<Turn>,
+        useTools: Boolean = true,
+        onText: (String) -> Unit = {}
+    ): LlmReply = withContext(Dispatchers.IO) {
+        if (settings.apiKey.isBlank()) {
+            throw IllegalStateException("Falta la clave API. Abre los ajustes y pegala.")
+        }
+        val cleanTurns = turns.filter { it.text.isNotBlank() }.takeLast(30)
+        val withTools = useTools && settings.useTools
+        try {
+            call(settings, system, cleanTurns, withTools, onText)
+        } catch (e: ToolsRejected) {
+            call(settings, system, cleanTurns, false, onText)
+        }
+    }
+
+    /** Small check used by the setup screen. */
+    suspend fun test(settings: AppSettings): String = withContext(Dispatchers.IO) {
+        val reply = complete(
+            settings = settings,
+            system = "Responde solo con la palabra OK.",
+            turns = listOf(Turn("user", "Hola")),
+            useTools = false
+        )
+        reply.text.trim().ifBlank { "Conexion correcta." }
+    }
+
+    private fun call(
+        settings: AppSettings,
+        system: String,
+        turns: List<Turn>,
+        withTools: Boolean,
+        onText: (String) -> Unit
+    ): LlmReply =
+        if (settings.provider == "openrouter") {
+            openRouter(settings, system, turns, withTools, onText)
+        } else {
+            gemini(settings, system, turns, withTools, onText)
         }
 
-    private fun gemini(settings: AppSettings, system: String, turns: List<Turn>): String {
-        val model = settings.model.ifBlank { "gemini-2.5-flash" }
+    private fun gemini(
+        settings: AppSettings,
+        system: String,
+        turns: List<Turn>,
+        withTools: Boolean,
+        onText: (String) -> Unit
+    ): LlmReply {
+        val model = settings.model.ifBlank { DEFAULT_GEMINI }
         return try {
-            geminiCall(settings, system, turns, model)
-        } catch (e: Exception) {
-            val text = e.message.orEmpty()
-            if (model != FALLBACK_GEMINI && (text.contains("404") || text.contains("no existe"))) {
-                geminiCall(settings, system, turns, FALLBACK_GEMINI)
+            geminiStream(settings, system, turns, withTools, model, onText)
+        } catch (e: LlmHttpException) {
+            if (e.code == 404 && model != FALLBACK_GEMINI) {
+                geminiStream(settings, system, turns, withTools, FALLBACK_GEMINI, onText)
             } else {
                 throw e
             }
         }
     }
 
-    private fun geminiCall(settings: AppSettings, system: String, turns: List<Turn>, model: String): String {
+    private fun geminiStream(
+        settings: AppSettings,
+        system: String,
+        turns: List<Turn>,
+        withTools: Boolean,
+        model: String,
+        onText: (String) -> Unit
+    ): LlmReply {
+        val body = JSONObject()
+            .put(
+                "system_instruction",
+                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", system)))
+            )
+            .put("contents", geminiContents(turns))
+            .put(
+                "generationConfig",
+                JSONObject().put("temperature", 0.85).put("maxOutputTokens", 2048)
+            )
+        if (withTools) {
+            body.put(
+                "tools",
+                JSONArray().put(JSONObject().put("function_declarations", ToolCatalog.geminiDeclarations()))
+            )
+        }
+
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:streamGenerateContent?alt=sse&key=${settings.apiKey}"
+        val request = Request.Builder().url(url).post(body.toString().toRequestBody(Http.JSON)).build()
+
+        Http.client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) {
+                throw fromError(response.body?.string().orEmpty(), response.code, withTools)
+            }
+            val source = response.body?.source()
+                ?: throw IllegalStateException("Respuesta vacia del modelo.")
+            val text = StringBuilder()
+            val calls = mutableListOf<JarvisAction>()
+
+            while (true) {
+                val line = source.readUtf8Line() ?: break
+                if (!line.startsWith("data:")) continue
+                val payload = line.substring(5).trim()
+                if (payload.isEmpty() || payload == "[DONE]") continue
+                val json = runCatching { JSONObject(payload) }.getOrNull() ?: continue
+                val parts = json.optJSONArray("candidates")
+                    ?.optJSONObject(0)
+                    ?.optJSONObject("content")
+                    ?.optJSONArray("parts") ?: continue
+                for (i in 0 until parts.length()) {
+                    val part = parts.optJSONObject(i) ?: continue
+                    val piece = part.optString("text")
+                    if (piece.isNotEmpty()) {
+                        text.append(piece)
+                        onText(text.toString())
+                    }
+                    val functionCall = part.optJSONObject("functionCall")
+                    if (functionCall != null) {
+                        val name = functionCall.optString("name")
+                        if (name.isNotBlank()) {
+                            calls.add(
+                                JarvisAction(
+                                    name.lowercase(),
+                                    argsToMap(functionCall.optJSONObject("args"))
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (text.isBlank() && calls.isEmpty()) {
+                throw IllegalStateException("El modelo no devolvio texto. Revisa el modelo o la cuota.")
+            }
+            return LlmReply(text.toString(), calls)
+        }
+    }
+
+    private fun openRouter(
+        settings: AppSettings,
+        system: String,
+        turns: List<Turn>,
+        withTools: Boolean,
+        onText: (String) -> Unit
+    ): LlmReply {
+        val messages = JSONArray()
+        messages.put(JSONObject().put("role", "system").put("content", system))
+        turns.forEach {
+            messages.put(JSONObject().put("role", it.role).put("content", it.text))
+        }
+
+        val body = JSONObject()
+            .put("model", settings.model.ifBlank { DEFAULT_OPENROUTER })
+            .put("messages", messages)
+            .put("temperature", 0.85)
+            .put("max_tokens", 2048)
+            .put("stream", true)
+        if (withTools) {
+            body.put("tools", ToolCatalog.openAiTools())
+            body.put("tool_choice", "auto")
+        }
+
+        val request = Request.Builder()
+            .url("https://openrouter.ai/api/v1/chat/completions")
+            .header("Authorization", "Bearer ${settings.apiKey}")
+            .header("HTTP-Referer", "https://jarvis.app")
+            .header("X-Title", "JARVIS")
+            .post(body.toString().toRequestBody(Http.JSON))
+            .build()
+
+        Http.client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) {
+                throw fromError(response.body?.string().orEmpty(), response.code, withTools)
+            }
+            val source = response.body?.source()
+                ?: throw IllegalStateException("Respuesta vacia del modelo.")
+            val text = StringBuilder()
+            val names = mutableMapOf<Int, String>()
+            val arguments = mutableMapOf<Int, StringBuilder>()
+
+            while (true) {
+                val line = source.readUtf8Line() ?: break
+                if (!line.startsWith("data:")) continue
+                val payload = line.substring(5).trim()
+                if (payload.isEmpty() || payload == "[DONE]") continue
+                val json = runCatching { JSONObject(payload) }.getOrNull() ?: continue
+                json.optJSONObject("error")?.let { throw IllegalStateException(it.optString("message")) }
+                val delta = json.optJSONArray("choices")
+                    ?.optJSONObject(0)
+                    ?.optJSONObject("delta") ?: continue
+
+                val content = delta.optString("content")
+                if (content.isNotEmpty()) {
+                    text.append(content)
+                    onText(text.toString())
+                }
+
+                val toolCalls = delta.optJSONArray("tool_calls")
+                if (toolCalls != null) {
+                    for (i in 0 until toolCalls.length()) {
+                        val call = toolCalls.optJSONObject(i) ?: continue
+                        val index = call.optInt("index", i)
+                        val function = call.optJSONObject("function") ?: continue
+                        val name = function.optString("name")
+                        if (name.isNotBlank()) names[index] = name
+                        val argumentsPart = function.optString("arguments")
+                        if (argumentsPart.isNotEmpty()) {
+                            arguments.getOrPut(index) { StringBuilder() }.append(argumentsPart)
+                        }
+                    }
+                }
+            }
+
+            val calls = names.mapNotNull { (index, name) ->
+                val raw = arguments[index]?.toString().orEmpty()
+                val args = runCatching {
+                    if (raw.isBlank()) JSONObject() else JSONObject(raw)
+                }.getOrNull() ?: JSONObject()
+                JarvisAction(name.lowercase(), argsToMap(args))
+            }
+
+            if (text.isBlank() && calls.isEmpty()) {
+                throw IllegalStateException("El modelo no devolvio respuesta. Prueba otro modelo en los ajustes.")
+            }
+            return LlmReply(text.toString(), calls)
+        }
+    }
+
+    private fun geminiContents(turns: List<Turn>): JSONArray {
         val contents = JSONArray()
         var lastRole = ""
         for (turn in turns) {
@@ -80,82 +292,21 @@ class LlmClient {
                 lastRole = role
             }
         }
-
-        val body = JSONObject()
-            .put(
-                "system_instruction",
-                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", system)))
-            )
-            .put("contents", contents)
-            .put(
-                "generationConfig",
-                JSONObject().put("temperature", 0.85).put("maxOutputTokens", 1600)
-            )
-
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=${settings.apiKey}"
-        val request = Request.Builder()
-            .url(url)
-            .post(body.toString().toRequestBody(Http.JSON))
-            .build()
-
-        Http.client.newCall(request).execute().use { response ->
-            val text = response.body?.string().orEmpty()
-            if (!response.isSuccessful) throw IllegalStateException(friendlyError(text, response.code))
-            val json = JSONObject(text)
-            val candidates = json.optJSONArray("candidates")
-                ?: throw IllegalStateException(friendlyError(text, 200))
-            val first = candidates.optJSONObject(0)
-                ?: throw IllegalStateException("El modelo no respondió. Revisa la clave, el modelo o la cuota.")
-            val parts = first.optJSONObject("content")?.optJSONArray("parts")
-                ?: throw IllegalStateException("Respuesta vacía del modelo.")
-            val builder = StringBuilder()
-            for (i in 0 until parts.length()) {
-                builder.append(parts.getJSONObject(i).optString("text"))
-            }
-            if (builder.isBlank()) {
-                val reason = first.optString("finishReason")
-                throw IllegalStateException("El modelo devolvió una respuesta vacía ($reason).")
-            }
-            return builder.toString()
-        }
+        return contents
     }
 
-    private fun openRouter(settings: AppSettings, system: String, turns: List<Turn>): String {
-        val messages = JSONArray()
-        messages.put(JSONObject().put("role", "system").put("content", system))
-        turns.forEach {
-            messages.put(JSONObject().put("role", it.role).put("content", it.text))
+    private fun argsToMap(args: JSONObject?): Map<String, String> {
+        val map = mutableMapOf<String, String>()
+        if (args == null) return map
+        val keys = args.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            map[key] = args.optString(key)
         }
-
-        val body = JSONObject()
-            .put("model", settings.model.ifBlank { "meta-llama/llama-3.3-70b-instruct:free" })
-            .put("messages", messages)
-            .put("temperature", 0.85)
-            .put("max_tokens", 1600)
-
-        val request = Request.Builder()
-            .url("https://openrouter.ai/api/v1/chat/completions")
-            .header("Authorization", "Bearer ${settings.apiKey}")
-            .header("HTTP-Referer", "https://jarvis.app")
-            .header("X-Title", "JARVIS")
-            .post(body.toString().toRequestBody(Http.JSON))
-            .build()
-
-        Http.client.newCall(request).execute().use { response ->
-            val text = response.body?.string().orEmpty()
-            if (!response.isSuccessful) throw IllegalStateException(friendlyError(text, response.code))
-            val json = JSONObject(text)
-            val choices = json.optJSONArray("choices")
-                ?: throw IllegalStateException(friendlyError(text, 200))
-            val message = choices.optJSONObject(0)?.optJSONObject("message")
-                ?: throw IllegalStateException("El modelo no respondió.")
-            val content = message.optString("content")
-            if (content.isBlank()) throw IllegalStateException("El modelo devolvió una respuesta vacía.")
-            return content
-        }
+        return map
     }
 
-    private fun friendlyError(body: String, code: Int): String {
+    private fun fromError(body: String, code: Int, withTools: Boolean): Exception {
         val detail = try {
             val json = JSONObject(body)
             json.optJSONObject("error")?.optString("message")
@@ -164,13 +315,19 @@ class LlmClient {
         } catch (e: Exception) {
             ""
         }
-        val hint = when (code) {
-            401, 403 -> "La clave API no es válida o no tiene permiso."
-            404 -> "El modelo no existe. Prueba con otro nombre en los ajustes."
-            429 -> "Demasiadas peticiones. Espera un momento e intenta de nuevo."
-            400 -> "La petición fue rechazada por el proveedor."
-            else -> "Error del proveedor (código $code)."
+
+        if (withTools && (code == 400 || (code == 404 && detail.contains("tool", true)))) {
+            return ToolsRejected("El modelo no acepta herramientas.")
         }
-        return if (detail.isBlank()) hint else "$hint\n$detail"
+
+        val hint = when (code) {
+            400 -> "La peticion fue rechazada. Revisa el modelo en los ajustes."
+            401, 403 -> "La clave API no es valida o no tiene permiso."
+            404 -> "El modelo no existe. Escribe otro nombre en los ajustes."
+            429 -> "Demasiadas peticiones o cuota agotada. Espera un momento."
+            500, 502, 503, 504 -> "El proveedor de IA no responde ahora. Intenta en un minuto."
+            else -> "Error del proveedor (codigo $code)."
+        }
+        return LlmHttpException(code, if (detail.isBlank()) hint else "$hint\n$detail")
     }
 }

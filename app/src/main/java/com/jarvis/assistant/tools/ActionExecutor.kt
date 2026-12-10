@@ -1,18 +1,25 @@
 package com.jarvis.assistant.tools
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.AudioManager
 import android.net.Uri
 import android.os.BatteryManager
 import android.provider.AlarmClock
+import android.provider.CalendarContract
+import android.provider.ContactsContract
 import android.provider.Settings as AndroidSettings
 import android.view.KeyEvent
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
 import com.jarvis.assistant.ai.Http
 import com.jarvis.assistant.ai.JarvisAction
 import com.jarvis.assistant.data.Memory
+import com.jarvis.assistant.notifications.NotificationStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -44,12 +51,16 @@ class ActionExecutor(private val context: Context) {
                 }
                 "time" -> time()
                 "battery" -> battery()
-                "flashlight" -> flashlight(
-                    action.args["on"]?.trim()?.lowercase()?.let { it == "true" || it == "on" || it == "si" }
-                        ?: true
-                )
+                "flashlight" -> flashlight(isTruthy(action.args["on"]))
                 "dial" -> dial(action.args["number"].orEmpty())
                 "send_sms" -> sendSms(action.args["number"].orEmpty(), action.args["text"].orEmpty())
+                "call_contact" -> callContact(action.args["name"].orEmpty())
+                "send_whatsapp" -> sendWhatsapp(
+                    action.args["contact"].orEmpty(),
+                    action.args["text"].orEmpty()
+                )
+                "read_calendar" -> readCalendar()
+                "read_notifications" -> readNotifications()
                 "alarm" -> alarm(
                     action.args["hour"]?.toIntOrNull() ?: 8,
                     action.args["minute"]?.toIntOrNull() ?: 0,
@@ -70,6 +81,14 @@ class ActionExecutor(private val context: Context) {
             "No pude completar ${action.name}: ${e.message ?: e.javaClass.simpleName}"
         }
     }
+
+    private fun isTruthy(value: String?): Boolean {
+        val text = value?.trim()?.lowercase() ?: return true
+        return text == "true" || text == "1" || text == "on" || text == "si" || text == "encender"
+    }
+
+    private fun hasPermission(permission: String): Boolean =
+        ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
 
     private fun openApp(query: String): String {
         val pm = context.packageManager
@@ -144,8 +163,7 @@ class ActionExecutor(private val context: Context) {
     }
 
     private fun weather(city: String): String {
-        val place = city.ifBlank { "" }
-        val encoded = URLEncoder.encode(place, "UTF-8").replace("+", "%20")
+        val encoded = URLEncoder.encode(city, "UTF-8").replace("+", "%20")
         val url = "https://wttr.in/$encoded?format=j1"
         val body = Http.get(url)
         val json = JSONObject(body)
@@ -196,6 +214,106 @@ class ActionExecutor(private val context: Context) {
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         )
         return "Abri la app de mensajes con el texto listo."
+    }
+
+    private fun findContactNumber(name: String): Pair<String, String>? {
+        if (!hasPermission(Manifest.permission.READ_CONTACTS)) return null
+        val uri = Uri.withAppendedPath(
+            ContactsContract.CommonDataKinds.Phone.CONTENT_FILTER_URI,
+            Uri.encode(name)
+        )
+        val projection = arrayOf(
+            ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+            ContactsContract.CommonDataKinds.Phone.NUMBER
+        )
+        var number: String? = null
+        var label = name
+        context.contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                label = cursor.getString(0) ?: name
+                number = cursor.getString(1)
+            }
+        }
+        val found = number ?: return null
+        return label to found
+    }
+
+    private fun callContact(name: String): String {
+        if (name.isBlank()) return "Necesito el nombre del contacto."
+        if (!hasPermission(Manifest.permission.READ_CONTACTS)) {
+            return "Necesito permiso de contactos. Activalo en Ajustes > Permisos del telefono."
+        }
+        val found = findContactNumber(name) ?: return "No encontre el contacto \"$name\"."
+        context.startActivity(
+            Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + Uri.encode(found.second)))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+        return "Te preparo la llamada a ${found.first}."
+    }
+
+    private fun sendWhatsapp(contact: String, text: String): String {
+        if (contact.isBlank()) return "Necesito el nombre o el numero del contacto."
+        val digits = contact.filter { it.isDigit() }
+        val number = if (digits.length >= 7) digits else findContactNumber(contact)?.second?.filter { it.isDigit() }
+        if (number.isNullOrBlank()) {
+            if (!hasPermission(Manifest.permission.READ_CONTACTS)) {
+                return "Necesito permiso de contactos para buscar a \"$contact\"."
+            }
+            return "No encontre un numero para \"$contact\"."
+        }
+        val encoded = if (text.isBlank()) "" else "?text=" + URLEncoder.encode(text, "UTF-8")
+        val url = "https://wa.me/$number$encoded"
+        context.startActivity(
+            Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+        return "Abri WhatsApp con el mensaje listo para $contact."
+    }
+
+    private fun readCalendar(): String {
+        if (!hasPermission(Manifest.permission.READ_CALENDAR)) {
+            return "Necesito permiso de calendario. Activalo en Ajustes > Permisos del telefono."
+        }
+        val now = System.currentTimeMillis()
+        val until = now + 7L * 24 * 60 * 60 * 1000
+        val uri = CalendarContract.Instances.CONTENT_URI.buildUpon()
+            .appendPath(now.toString())
+            .appendPath(until.toString())
+            .build()
+        val projection = arrayOf(
+            CalendarContract.Instances.TITLE,
+            CalendarContract.Instances.BEGIN
+        )
+        val format = SimpleDateFormat("EEE d MMM, HH:mm", Locale("es", "ES"))
+        val events = mutableListOf<String>()
+        try {
+            context.contentResolver.query(
+                uri,
+                projection,
+                null,
+                null,
+                CalendarContract.Instances.BEGIN + " ASC"
+            )?.use { cursor ->
+                while (cursor.moveToNext() && events.size < 8) {
+                    val title = cursor.getString(0) ?: "(sin titulo)"
+                    events.add(format.format(Date(cursor.getLong(1))) + ": " + title)
+                }
+            }
+        } catch (e: Exception) {
+            return "No pude leer el calendario: ${e.message}"
+        }
+        return if (events.isEmpty()) "No hay eventos en los proximos 7 dias."
+        else "Proximos eventos:\n" + events.joinToString("\n")
+    }
+
+    private fun readNotifications(): String {
+        val enabled = NotificationManagerCompat.getEnabledListenerPackages(context)
+            .contains(context.packageName)
+        if (!enabled) {
+            return "Necesito acceso a las notificaciones. Activalo en Ajustes > Permisos del telefono > Notificaciones."
+        }
+        val items = NotificationStore.recent()
+        return if (items.isEmpty()) "No hay notificaciones recientes."
+        else "Notificaciones recientes:\n" + items.joinToString("\n")
     }
 
     private fun alarm(hour: Int, minute: Int, label: String): String {
