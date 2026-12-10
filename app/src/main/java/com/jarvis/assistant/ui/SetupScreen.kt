@@ -51,7 +51,7 @@ fun SetupScreen(onDone: () -> Unit) {
     val scope = rememberCoroutineScope()
     val current = remember { Settings.read(context) }
 
-    var provider by remember { mutableStateOf(if (current.provider == "openrouter") "openrouter" else "gemini") }
+    var provider by remember { mutableStateOf(if (current.provider in listOf("openrouter", "groq")) current.provider else "gemini") }
     var apiKey by remember { mutableStateOf(current.apiKey) }
     var model by remember { mutableStateOf(current.model.ifBlank { Settings.defaultModel(current.provider) }) }
     var userName by remember { mutableStateOf(current.userName) }
@@ -107,9 +107,9 @@ fun SetupScreen(onDone: () -> Unit) {
             letterSpacing = 1.sp
         )
         Spacer(Modifier.height(8.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             ProviderCard(
-                title = "Google Gemini",
+                title = "Gemini",
                 subtitle = "Recomendado",
                 selected = provider == "gemini",
                 modifier = Modifier.weight(1f)
@@ -126,6 +126,16 @@ fun SetupScreen(onDone: () -> Unit) {
             ) {
                 provider = "openrouter"
                 model = Settings.defaultModel("openrouter")
+                testResult = null
+            }
+            ProviderCard(
+                title = "Groq",
+                subtitle = "Rapido y gratis",
+                selected = provider == "groq",
+                modifier = Modifier.weight(1f)
+            ) {
+                provider = "groq"
+                model = Settings.defaultModel("groq")
                 testResult = null
             }
         }
@@ -152,7 +162,15 @@ fun SetupScreen(onDone: () -> Unit) {
             },
             modifier = Modifier.fillMaxWidth(),
             label = { Text("Clave API") },
-            placeholder = { Text(if (provider == "gemini") "AIza..." else "sk-or-v1-...") },
+            placeholder = {
+                Text(
+                    when (provider) {
+                        "openrouter" -> "sk-or-v1-..."
+                        "groq" -> "gsk_..."
+                        else -> "AIza..."
+                    }
+                )
+            },
             singleLine = true,
             visualTransformation = PasswordVisualTransformation(),
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
@@ -160,10 +178,14 @@ fun SetupScreen(onDone: () -> Unit) {
         )
         Spacer(Modifier.height(6.dp))
         Text(
-            if (provider == "gemini")
-                "Consiguela gratis en aistudio.google.com, boton \"Create API key\"."
-            else
-                "Consiguela en openrouter.ai, seccion Keys. Los modelos con :free son gratis.",
+            when (provider) {
+                "openrouter" ->
+                    "Consiguela en openrouter.ai, seccion Keys. Los modelos con :free son gratis."
+                "groq" ->
+                    "Consiguela gratis en console.groq.com, seccion API Keys. Es rapida y da 1.000 peticiones al dia."
+                else ->
+                    "Consiguela gratis en aistudio.google.com, boton \"Create API key\"."
+            },
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             fontSize = 11.sp,
             modifier = Modifier.fillMaxWidth()

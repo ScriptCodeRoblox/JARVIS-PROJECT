@@ -1,7 +1,7 @@
 # J.A.R.V.I.S. — Asistente personal para Android
 
 Un asistente de IA para tu telefono, inspirado en el JARVIS de Iron Man.
-Funciona con **tu propia clave API** de Google Gemini (gratis) o de OpenRouter.
+Funciona con **tu propia clave API** de Google Gemini (gratis), de OpenRouter o de Groq.
 No hay cuentas, no hay suscripciones y tu clave se queda cifrada en tu telefono.
 
 ## Que puede hacer
@@ -55,6 +55,14 @@ Las notificaciones se activan en la pantalla de Android que se abre al pulsar "D
 3. Copia la clave (empieza por `sk-or-v1-...`).
 4. En el campo "Modelo" puedes dejar el que viene o escribir uno con `:free` al final para no gastar.
 
+**Groq** (el mas rapido y con mas cupo diario):
+1. Entra en https://console.groq.com/keys
+2. Crea una cuenta y pulsa **Create API Key**.
+3. Copia la clave (empieza por `gsk_`).
+4. JARVIS elige solo el modelo `llama-3.3-70b-versatile`. El plan gratis da 30 peticiones por minuto y 1.000 al dia.
+
+En los tres casos la app reconoce el proveedor por el inicio de la clave: `AIza` es Gemini, `sk-or-` es OpenRouter y `gsk_` es Groq.
+
 ## Widget y ajustes rapidos
 
 - **Widget**: manten pulsada la pantalla de inicio, elige "Widgets", busca JARVIS y arrastralo.
@@ -79,7 +87,7 @@ Para revisar que la app arranca sin cerrarse:
 ## Como funciona por dentro
 
 - Kotlin + Jetpack Compose.
-- `LlmClient` habla con Gemini o OpenRouter en streaming, y usa las **herramientas oficiales** (function calling) de cada proveedor.
+- `LlmClient` habla con Gemini, OpenRouter o Groq en streaming, y usa las **herramientas oficiales** (function calling) de cada proveedor. Groq y OpenRouter comparten el mismo formato.
 - `ToolCatalog` define las acciones que el modelo puede pedir.
 - `ActionExecutor` ejecuta esas acciones en el telefono.
 - Si un modelo no acepta herramientas, la app cae a un formato de texto simple (`[[ACTION:{...}]]`) sin romper la conversacion.

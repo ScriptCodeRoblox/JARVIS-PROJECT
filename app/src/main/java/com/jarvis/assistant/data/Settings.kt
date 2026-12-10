@@ -12,9 +12,17 @@ object Settings {
     @Volatile
     private var cached: SharedPreferences? = null
 
-    fun defaultModel(provider: String): String =
-        if (provider == "openrouter") "meta-llama/llama-3.3-70b-instruct:free"
-        else "gemini-2.5-flash"
+    fun defaultModel(provider: String): String = when (provider) {
+        "openrouter" -> "meta-llama/llama-3.3-70b-instruct:free"
+        "groq" -> "llama-3.3-70b-versatile"
+        else -> "gemini-2.5-flash"
+    }
+
+    fun providerLabel(provider: String): String = when (provider) {
+        "openrouter" -> "OpenRouter"
+        "groq" -> "Groq"
+        else -> "Gemini"
+    }
 
     /** Tries encrypted storage first. Falls back to normal storage if the phone refuses. */
     private fun prefs(context: Context): SharedPreferences {
@@ -96,6 +104,7 @@ object Settings {
         val clean = key.trim()
         return when {
             clean.startsWith("AIza") -> "gemini"
+            clean.startsWith("gsk_") -> "groq"
             clean.startsWith("sk-or-") -> "openrouter"
             clean.startsWith("sk-") -> "openrouter"
             else -> null

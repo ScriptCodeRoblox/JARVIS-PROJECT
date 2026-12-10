@@ -38,13 +38,16 @@ object Http {
     }
 }
 
-/** Talks to Google Gemini or OpenRouter, with real tools and live text. */
+/** Talks to Google Gemini, OpenRouter or Groq, with real tools and live text. */
 class LlmClient {
 
     private companion object {
         const val DEFAULT_GEMINI = "gemini-2.5-flash"
         const val FALLBACK_GEMINI = "gemini-2.5-flash"
         const val DEFAULT_OPENROUTER = "meta-llama/llama-3.3-70b-instruct:free"
+        const val DEFAULT_GROQ = "llama-3.3-70b-versatile"
+        const val OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+        const val GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
     }
 
     suspend fun complete(
@@ -83,12 +86,11 @@ class LlmClient {
         turns: List<Turn>,
         withTools: Boolean,
         onText: (String) -> Unit
-    ): LlmReply =
-        if (settings.provider == "openrouter") {
-            openRouter(settings, system, turns, withTools, onText)
-        } else {
-            gemini(settings, system, turns, withTools, onText)
-        }
+    ): LlmReply = when (settings.provider) {
+        "openrouter" -> openRouter(settings, system, turns, withTools, onText)
+        "groq" -> groq(settings, system, turns, withTools, onText)
+        else -> gemini(settings, system, turns, withTools, onText)
+    }
 
     private fun gemini(
         settings: AppSettings,
@@ -191,6 +193,36 @@ class LlmClient {
         turns: List<Turn>,
         withTools: Boolean,
         onText: (String) -> Unit
+    ): LlmReply = openAi(
+        settings, system, turns, withTools, onText,
+        url = OPENROUTER_URL,
+        defaultModel = DEFAULT_OPENROUTER,
+        headers = mapOf("HTTP-Referer" to "https://jarvis.app", "X-Title" to "JARVIS")
+    )
+
+    /** Groq speaks the same format as OpenRouter, so it reuses the same code. */
+    private fun groq(
+        settings: AppSettings,
+        system: String,
+        turns: List<Turn>,
+        withTools: Boolean,
+        onText: (String) -> Unit
+    ): LlmReply = openAi(
+        settings, system, turns, withTools, onText,
+        url = GROQ_URL,
+        defaultModel = DEFAULT_GROQ,
+        headers = emptyMap()
+    )
+
+    private fun openAi(
+        settings: AppSettings,
+        system: String,
+        turns: List<Turn>,
+        withTools: Boolean,
+        onText: (String) -> Unit,
+        url: String,
+        defaultModel: String,
+        headers: Map<String, String>
     ): LlmReply {
         val messages = JSONArray()
         messages.put(JSONObject().put("role", "system").put("content", system))
@@ -199,7 +231,7 @@ class LlmClient {
         }
 
         val body = JSONObject()
-            .put("model", settings.model.ifBlank { DEFAULT_OPENROUTER })
+            .put("model", settings.model.ifBlank { defaultModel })
             .put("messages", messages)
             .put("temperature", 0.85)
             .put("max_tokens", 2048)
@@ -209,13 +241,11 @@ class LlmClient {
             body.put("tool_choice", "auto")
         }
 
-        val request = Request.Builder()
-            .url("https://openrouter.ai/api/v1/chat/completions")
+        val builder = Request.Builder()
+            .url(url)
             .header("Authorization", "Bearer ${settings.apiKey}")
-            .header("HTTP-Referer", "https://jarvis.app")
-            .header("X-Title", "JARVIS")
-            .post(body.toString().toRequestBody(Http.JSON))
-            .build()
+        headers.forEach { (name, value) -> builder.header(name, value) }
+        val request = builder.post(body.toString().toRequestBody(Http.JSON)).build()
 
         Http.client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {

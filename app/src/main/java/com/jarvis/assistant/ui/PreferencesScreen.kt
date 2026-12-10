@@ -117,7 +117,7 @@ fun PreferencesScreen(
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
-                    "Proveedor: ${if (settings.provider == "gemini") "Gemini" else "OpenRouter"} - ${settings.model}",
+                    "Proveedor: ${Settings.providerLabel(settings.provider)} - ${settings.model}",
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     fontSize = 11.sp
                 )
